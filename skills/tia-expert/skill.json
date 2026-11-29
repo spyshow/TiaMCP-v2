@@ -14,6 +14,7 @@
     "list_connected_hardware", "connected hardware", "profinet devices",
     "add_hardware_device", "add hardware", "add device",
     "import_plc_block", "import block", "import xml",
+    "export_plc_block", "export block", "export xml", "read block", "block internals", "scaling constants", "pid tuning",
     "create_plc_tag_table", "create tag table", "new tag table",
     "add_plc_tag", "add tag", "create tag",
     "PLC", "TIA Portal", "Siemens", "Profinet", "Profibus", "S7-1200", "S7-1500", "S7-300", "S7-400"

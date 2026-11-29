@@ -101,9 +101,20 @@ The server provides deep visibility into PLC software components.
   ```json
   get_plc_tags(device_name: "PLC_1")
   ```
-* **Import Blocks**: Import a PLC block from an XML file.
+* **Import Blocks**: Import a PLC block from a SimaticML XML file. Automatically locates the existing block's subfolder (by reading `<Name>` from the XML) and overwrites using `ImportOptions.Override` by default. Optional `group_path` (e.g., `"02_Parameters"` or `"Program blocks/02_Parameters"`, creating missing nested folders) and `overwrite` (`true` by default; `false` uses `ImportOptions.None`) are also supported.
   ```json
-  import_plc_block(device_name: "PLC_1", xml_path: "C:\\Exports\\Main_FB.xml")
+  import_plc_block(device_name: "PLC_1", xml_path: "C:\\Exports\\FC9_parameters.xml")
+  import_plc_block(device_name: "PLC_1", xml_path: "C:\\Exports\\NewBlock.xml", group_path: "02_Parameters", overwrite: true)
+  ```
+* **Export Blocks**: Export a PLC block (OB, FB, FC, DB, or Technology Object DB such as `PID_Compact`) to inspect raw LAD/FBD/SCL/STL network internals, scaling constants, PID tuning parameters, `CALCULATE` math formulas, and DB start values.
+  - `block_name`: Exact block name (e.g., `"FB_Scaling"`, `"PID_Compact_1"`) or block designator (e.g., `"OB1"`, `"FB10"`, `"FC9"`, `"DB101"`). Searches user block groups, `SystemBlockGroups`, and `TechnologicalObjectGroup`.
+  - `format`: `"raw"` / `"xml"` *(default, raw SimaticML XML)*, `"parsed"` *(structured JSON with interface/DB start values, decoded LAD/FBD `FlgNet` pins/constants/equations, reconstructed SCL/STL, and Technology Object parameters)*, or `"source"` *(native `.scl`/`.awl`/`.db` text via `ExternalSourceGroup.GenerateSource`)*.
+  - `export_options`: `"WithDefaults"` *(default)*, `"None"`, `"WithReadOnly"`, or `"All"`.
+  - `output_path`: Optional path to save the exported file on disk (uses and cleans up a temporary file if omitted).
+  ```json
+  export_plc_block(device_name: "PLC_1", block_name: "FB_Scaling")
+  export_plc_block(device_name: "PLC_1", block_name: "PID_Compact_1", format: "parsed")
+  export_plc_block(device_name: "PLC_1", block_name: "FC_Math", format: "source", output_path: "C:\\Exports\\FC_Math.scl")
   ```
 * **Tag Management**: Create tag tables and add tags dynamically.
   ```json

@@ -8,8 +8,8 @@ Bridge the gap between AI assistants and Industrial Automation. This MCP (Model 
 
 TIA Portal MCP Server provides a standardized interface for AI models to:
 *   **Explore**: List projects, devices, networks, and PLC blocks.
-*   **Read**: Extract PLC tags, block descriptions, and hardware configurations.
-*   **Write**: Create tag tables, add tags, and import PLC blocks from XML.
+*   **Read**: Extract PLC tags, block descriptions, hardware configurations, and raw or parsed LAD/FBD/SCL/STL/DB block internals (scaling constants, PID tuning parameters, math formulas, and DB start values).
+*   **Write**: Create tag tables, add tags, and import/overwrite PLC blocks from SimaticML XML directly into their existing or target subfolders.
 *   **Configure**: Add hardware devices using MLFB/Article numbers.
 
 This tool is designed for automation engineers who want to leverage AI for code generation, documentation, project auditing, and hardware configuration within the Siemens ecosystem.
@@ -104,7 +104,8 @@ Once installed, you can use the following tools through your AI assistant.
 | `get_plc_tags` | Exports all tag tables and tags from a PLC. | "Show me all tags in 'PLC_1'" |
 | `list_connected_hardware` | Shows IO systems and assigned IO devices. | "What hardware is connected to the PROFINET system of 'PLC_1'?" |
 | `add_hardware_device` | Adds a new device via Article Number (MLFB). | "Add a CPU 1511 (6ES7 511-1AK02-0AB0) named 'NewPLC'" |
-| `import_plc_block` | Imports a block from an XML file. | "Import the block from C:\Exports\MotorControl.xml into 'PLC_1'" |
+| `import_plc_block` | Imports a block from a SimaticML XML file into its existing subfolder (or optional `group_path`), overwriting by default (`ImportOptions.Override`). | "Import the block from C:\Exports\FC9_parameters.xml into 'PLC_1'" |
+| `export_plc_block` | Exports a PLC block (`raw` SimaticML XML, `parsed` JSON, or native `source`) to inspect LAD/FBD/SCL/STL internals, scaling constants, PID tuning parameters, and math formulas. | "Export 'FB_Scaling' from 'PLC_1' and show the scaling constants and formulas" |
 | `create_plc_tag_table` | Creates a new empty tag table. | "Create a new tag table called 'SafetyTags' in 'PLC_1'" |
 | `add_plc_tag` | Adds a single tag to a specific table. | "Add a Bool tag 'Start_Button' at I0.0 to 'Inputs' table in 'PLC_1'" |
 
@@ -147,6 +148,8 @@ You don't need to know the tool names. Just talk to your AI assistant naturally:
     > "Show me the IP addresses of all CPUs and tell me which IO devices are connected to them."
 *   **PLC Programming**:
     > "Find the PLC named 'Main_Controller' and list all its Function Blocks. Are there any comments explaining what 'FB10' does?"
+*   **Block Inspection & Auditing**:
+    > "Export 'FB_TempControl' and 'PID_Compact_1' from 'PLC_1' in parsed format and summarize the 4–20 mA scaling constants, CALCULATE formulas, and PID tuning parameters (Gain, Ti, Td)."
 *   **Tag Management**:
     > "I need to add a new sensor. Create a tag called 'Level_Sensor' with type 'Real' at memory address 'MD20' in the 'Process_Tags' table."
 *   **Bulk Operations**:

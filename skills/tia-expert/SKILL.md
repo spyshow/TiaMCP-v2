@@ -31,3 +31,6 @@ Enforce these standards when the user asks you to create or modify content:
 
 ### Adding a new feature (e.g., Motor Control)
 1. `list_plc_blocks` (find where to add it) -> 2. `create_plc_tag_table` (for the motor) -> 3. `add_plc_tag` (for Start/Stop/Fault) -> 4. `import_plc_block` (import the logic).
+
+### Auditing block internals (Scaling, PID Tuning, Math Formulas)
+1. `list_plc_blocks` (find target OB/FB/FC/DB) -> 2. `export_plc_block` with `format: "parsed"` (for decoded LAD/FBD instructions, constants, CALCULATE equations, reconstructed SCL, and DB/PID start values) or `format: "raw"` (for full SimaticML XML).

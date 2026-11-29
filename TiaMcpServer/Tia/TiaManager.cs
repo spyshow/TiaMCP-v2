@@ -3,13 +3,17 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text.RegularExpressions;
+using System.Xml.Linq;
 using Newtonsoft.Json;
 using Siemens.Engineering;
 using Siemens.Engineering.HW;
 using Siemens.Engineering.HW.Features;
 using Siemens.Engineering.SW;
 using Siemens.Engineering.SW.Blocks;
+using Siemens.Engineering.SW.ExternalSources;
 using Siemens.Engineering.SW.Tags;
+using Siemens.Engineering.SW.TechnologicalObjects;
 using Siemens.Engineering.Hmi;
 using Siemens.Engineering.Hmi.Screen;
 
@@ -941,33 +945,587 @@ namespace TiaMcpServer.Tia
             }
         }
 
-        public string ImportPlcBlock(string deviceName, string xmlPath)
+        public string ImportPlcBlock(string deviceName, string xmlPath, string groupPath = null, bool overwrite = true)
         {
             if (_currentProject == null) return "No project open.";
             try
             {
-                DeviceItem plcItem = FindDeviceItem(_currentProject, deviceName);
-                if (plcItem == null) return $"Device '{deviceName}' not found.";
-
-                var softwareContainer = plcItem.GetService<Siemens.Engineering.HW.Features.SoftwareContainer>();
-                if (softwareContainer == null || softwareContainer.Software == null)
-                    return $"Device '{deviceName}' does not contain software.";
-
-                var software = softwareContainer.Software as PlcSoftware;
-                if (software == null) return $"Device '{deviceName}' software is not PlcSoftware.";
+                PlcSoftware software = FindPlcSoftware(deviceName, out string softwareError);
+                if (software == null) return softwareError;
 
                 FileInfo xmlFile = new FileInfo(xmlPath);
                 if (!xmlFile.Exists) return $"XML file not found: {xmlPath}";
 
-                PlcBlockComposition blocks = software.BlockGroup.Blocks;
-                IList<PlcBlock> importedBlocks = blocks.Import(xmlFile, ImportOptions.None);
-                
-                return $"Successfully imported {importedBlocks.Count} block(s) to {deviceName}.";
+                PlcBlockGroup targetGroup = software.BlockGroup;
+                string resolvedGroupPath = "Program blocks";
+
+                if (!string.IsNullOrWhiteSpace(groupPath))
+                {
+                    targetGroup = ResolveOrCreateBlockGroup(software.BlockGroup, groupPath, out resolvedGroupPath);
+                }
+                else
+                {
+                    string xmlBlockName = ExtractBlockNameFromXml(xmlFile.FullName);
+                    if (!string.IsNullOrEmpty(xmlBlockName))
+                    {
+                        var existingGroup = FindExistingBlockGroup(software.BlockGroup, xmlBlockName);
+                        if (existingGroup != null)
+                        {
+                            targetGroup = existingGroup.Item1;
+                            resolvedGroupPath = existingGroup.Item2;
+                        }
+                    }
+                }
+
+                ImportOptions importOption = overwrite ? ImportOptions.Override : ImportOptions.None;
+                PlcBlockComposition blocks = targetGroup.Blocks;
+                IList<PlcBlock> importedBlocks = blocks.Import(xmlFile, importOption);
+
+                string importedNames = importedBlocks.Count > 0
+                    ? " [" + string.Join(", ", importedBlocks.Select(b => b.Name)) + "]"
+                    : "";
+
+                return $"Successfully imported {importedBlocks.Count} block(s){importedNames} to '{deviceName}' in '{resolvedGroupPath}' ({importOption}).";
             }
             catch (Exception ex)
             {
                 return $"Error importing PLC block: {ex.Message}";
             }
+        }
+
+        private static string ExtractBlockNameFromXml(string xmlPath)
+        {
+            try
+            {
+                XDocument doc = XDocument.Load(xmlPath);
+                XElement root = doc.Root;
+                if (root == null) return null;
+
+                XElement blockEl = root.Elements()
+                    .FirstOrDefault(e => e.Name.LocalName.StartsWith("SW.Blocks.", StringComparison.OrdinalIgnoreCase));
+                if (blockEl == null) return null;
+
+                XElement attrList = blockEl.Elements().FirstOrDefault(e => e.Name.LocalName == "AttributeList");
+                XElement nameEl = attrList?.Elements().FirstOrDefault(e => e.Name.LocalName == "Name");
+                return nameEl?.Value?.Trim();
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private Tuple<PlcBlockGroup, string> FindExistingBlockGroup(PlcBlockGroup rootGroup, string blockName)
+        {
+            // Priority 1: exact name match
+            var exact = FindExistingBlockGroupRecursive(rootGroup, "Program blocks", blockName, StringComparison.Ordinal);
+            if (exact != null) return exact;
+
+            // Priority 2: case-insensitive name match
+            return FindExistingBlockGroupRecursive(rootGroup, "Program blocks", blockName, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private Tuple<PlcBlockGroup, string> FindExistingBlockGroupRecursive(PlcBlockGroup group, string currentPath, string blockName, StringComparison comparison)
+        {
+            if (group == null) return null;
+
+            foreach (PlcBlock block in group.Blocks)
+            {
+                if (string.Equals(block.Name, blockName, comparison))
+                {
+                    return Tuple.Create(group, currentPath);
+                }
+            }
+
+            foreach (PlcBlockUserGroup childGroup in group.Groups)
+            {
+                var found = FindExistingBlockGroupRecursive(childGroup, $"{currentPath}/{childGroup.Name}", blockName, comparison);
+                if (found != null) return found;
+            }
+
+            return null;
+        }
+
+        private PlcBlockGroup ResolveOrCreateBlockGroup(PlcBlockSystemGroup rootGroup, string groupPath, out string resolvedPath)
+        {
+            var segments = groupPath
+                .Replace('\\', '/')
+                .Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries)
+                .Select(s => s.Trim())
+                .Where(s => !string.IsNullOrEmpty(s))
+                .ToList();
+
+            // Allow optional leading "Program blocks" prefix
+            if (segments.Count > 0 && string.Equals(segments[0], "Program blocks", StringComparison.OrdinalIgnoreCase))
+            {
+                segments.RemoveAt(0);
+            }
+
+            PlcBlockGroup current = rootGroup;
+            resolvedPath = "Program blocks";
+
+            foreach (string segment in segments)
+            {
+                PlcBlockUserGroup next = current.Groups.Find(segment)
+                    ?? current.Groups.FirstOrDefault(g => string.Equals(g.Name, segment, StringComparison.OrdinalIgnoreCase))
+                    ?? current.Groups.Create(segment);
+
+                current = next;
+                resolvedPath += "/" + next.Name;
+            }
+
+            return current;
+        }
+
+        public string ExportPlcBlock(string deviceName, string blockName, string outputPath = null, string format = "raw", string exportOptions = "WithDefaults")
+        {
+            if (_currentProject == null)
+            {
+                return JsonConvert.SerializeObject(new { Error = "No project is currently open in TIA Portal." });
+            }
+
+            if (string.IsNullOrWhiteSpace(deviceName))
+            {
+                return JsonConvert.SerializeObject(new { Error = "Parameter 'device_name' is required." });
+            }
+
+            if (string.IsNullOrWhiteSpace(blockName))
+            {
+                return JsonConvert.SerializeObject(new { Error = "Parameter 'block_name' is required." });
+            }
+
+            string normalizedFormat = string.IsNullOrWhiteSpace(format) ? "raw" : format.Trim().ToLowerInvariant();
+            if (normalizedFormat == "xml") normalizedFormat = "raw";
+            if (normalizedFormat != "raw" && normalizedFormat != "parsed" && normalizedFormat != "source")
+            {
+                return JsonConvert.SerializeObject(new
+                {
+                    Error = $"Invalid format '{format}'. Supported formats: 'raw' (or 'xml'), 'parsed', 'source'."
+                });
+            }
+
+            if (!TryParseExportOptions(exportOptions, out ExportOptions parsedOptions, out string optionsError))
+            {
+                return JsonConvert.SerializeObject(new { Error = optionsError });
+            }
+
+            PlcSoftware software = FindPlcSoftware(deviceName, out string softwareError);
+            if (software == null)
+            {
+                return JsonConvert.SerializeObject(new { Error = softwareError });
+            }
+
+            var blockMatch = FindPlcBlock(software, blockName, out List<string> suggestions);
+            if (blockMatch == null)
+            {
+                var errObj = new Dictionary<string, object>
+                {
+                    { "Error", $"Block '{blockName}' not found in PLC '{deviceName}'." }
+                };
+                if (suggestions != null && suggestions.Count > 0)
+                {
+                    errObj["Suggestions"] = suggestions;
+                }
+                return JsonConvert.SerializeObject(errObj, Formatting.Indented);
+            }
+
+            PlcBlock block = blockMatch.Item1;
+            string groupPath = blockMatch.Item2;
+
+            var blockMeta = new Dictionary<string, object>
+            {
+                { "Device", deviceName },
+                { "Name", block.Name },
+                { "Type", block.GetType().Name },
+                { "Number", block.Number },
+                { "ProgrammingLanguage", block.ProgrammingLanguage.ToString() },
+                { "GroupPath", groupPath },
+                { "IsConsistent", block.IsConsistent },
+                { "IsKnowHowProtected", block.IsKnowHowProtected },
+                { "MemoryLayout", block.MemoryLayout.ToString() }
+            };
+
+            if (block.IsKnowHowProtected)
+            {
+                return JsonConvert.SerializeObject(new
+                {
+                    Error = $"Block '{block.Name}' is Know-How Protected and cannot be exported via TIA Openness until unlocked in TIA Portal.",
+                    Block = blockMeta
+                }, Formatting.Indented);
+            }
+
+            bool isTempFile = string.IsNullOrWhiteSpace(outputPath);
+            string ext = normalizedFormat == "source" ? ".scl" : ".xml";
+            string targetPath = isTempFile
+                ? Path.Combine(Path.GetTempPath(), $"tiamcp_export_{Guid.NewGuid():N}{ext}")
+                : Path.GetFullPath(outputPath);
+
+            try
+            {
+                string parentDir = Path.GetDirectoryName(targetPath);
+                if (!string.IsNullOrEmpty(parentDir) && !Directory.Exists(parentDir))
+                {
+                    Directory.CreateDirectory(parentDir);
+                }
+
+                // TIA Openness throws if the export target file already exists
+                if (File.Exists(targetPath))
+                {
+                    File.Delete(targetPath);
+                }
+
+                FileInfo targetFile = new FileInfo(targetPath);
+
+                if (normalizedFormat == "source")
+                {
+                    try
+                    {
+                        software.ExternalSourceGroup.GenerateSource(
+                            new IGenerateSource[] { block },
+                            targetFile,
+                            GenerateOptions.None);
+                    }
+                    catch (Exception ex)
+                    {
+                        return JsonConvert.SerializeObject(new
+                        {
+                            Error = $"Native source generation failed for '{block.Name}' ({block.ProgrammingLanguage}): {ex.Message}",
+                            Hint = "External source generation only supports SCL, STL, and DB blocks. Use format='raw' or format='parsed' for LAD/FBD/GRAPH blocks.",
+                            Block = blockMeta
+                        }, Formatting.Indented);
+                    }
+
+                    string sourceText = File.ReadAllText(targetPath);
+                    if (!isTempFile)
+                    {
+                        return $"// Saved to: {targetPath}\n{sourceText}";
+                    }
+                    return sourceText;
+                }
+
+                // SimaticML XML export (supports LAD, FBD, SCL, STL, DB, GRAPH, etc.)
+                try
+                {
+                    block.Export(targetFile, parsedOptions);
+                }
+                catch (Exception exportEx)
+                {
+                    // Fallback for Technology Object DBs (e.g. PID_Compact, PID_Temp) if XML export is restricted
+                    if (block is TechnologicalInstanceDB toDbFallback)
+                    {
+                        var toParams = ExtractTechnologicalParameters(toDbFallback);
+                        if (toParams.Count > 0)
+                        {
+                            return JsonConvert.SerializeObject(new
+                            {
+                                Block = blockMeta,
+                                Note = $"SimaticML XML export was not supported for this Technology Object ({exportEx.Message}); extracted live TechnologicalParameters instead.",
+                                TechnologicalParameters = toParams
+                            }, Formatting.Indented);
+                        }
+                    }
+
+                    string hint = !block.IsConsistent
+                        ? "Block is currently inconsistent (IsConsistent=false). Compile the block in TIA Portal and retry."
+                        : "Verify the block is compiled and supported for XML export in your TIA Portal version.";
+
+                    return JsonConvert.SerializeObject(new
+                    {
+                        Error = $"Error exporting block '{block.Name}': {exportEx.Message}",
+                        Hint = hint,
+                        Block = blockMeta
+                    }, Formatting.Indented);
+                }
+
+                string xmlContent = File.ReadAllText(targetPath);
+                if (!isTempFile)
+                {
+                    blockMeta["SavedTo"] = targetPath;
+                }
+
+                if (normalizedFormat == "parsed")
+                {
+                    var parsed = SimaticMlParser.Parse(xmlContent, blockMeta);
+                    if (block is TechnologicalInstanceDB toDb)
+                    {
+                        var toParams = ExtractTechnologicalParameters(toDb);
+                        if (toParams.Count > 0)
+                        {
+                            parsed["TechnologicalParameters"] = toParams;
+                        }
+                    }
+                    return JsonConvert.SerializeObject(parsed, Formatting.Indented);
+                }
+
+                // format == "raw": return exact SimaticML XML without JSON escaping bloat
+                if (!isTempFile)
+                {
+                    return xmlContent + $"\n<!-- Exported to: {targetPath} -->";
+                }
+                return xmlContent;
+            }
+            catch (Exception ex)
+            {
+                return JsonConvert.SerializeObject(new
+                {
+                    Error = $"Unexpected error exporting block '{block.Name}': {ex.Message}",
+                    Block = blockMeta
+                }, Formatting.Indented);
+            }
+            finally
+            {
+                if (isTempFile)
+                {
+                    try
+                    {
+                        if (File.Exists(targetPath)) File.Delete(targetPath);
+                    }
+                    catch { }
+                }
+            }
+        }
+
+        private PlcSoftware FindPlcSoftware(string deviceName, out string error)
+        {
+            error = null;
+
+            // 1. Direct DeviceItem match (existing convention)
+            DeviceItem plcItem = FindDeviceItem(_currentProject, deviceName);
+            if (plcItem != null)
+            {
+                var sw = ExtractPlcSoftware(plcItem);
+                if (sw != null) return sw;
+
+                sw = FindPlcSoftwareRecursive(plcItem.DeviceItems);
+                if (sw != null) return sw;
+            }
+
+            // 2. Fallback: match by root Device (station) name, exact then case-insensitive
+            var allDevices = GetAllDevices(_currentProject).ToList();
+            var matchingDevice = allDevices.FirstOrDefault(d => string.Equals(d.Name, deviceName, StringComparison.Ordinal))
+                ?? allDevices.FirstOrDefault(d => string.Equals(d.Name, deviceName, StringComparison.OrdinalIgnoreCase));
+
+            if (matchingDevice != null)
+            {
+                var sw = FindPlcSoftwareRecursive(matchingDevice.DeviceItems);
+                if (sw != null) return sw;
+
+                error = $"Device '{deviceName}' does not contain PlcSoftware.";
+                return null;
+            }
+
+            // 3. Fallback: case-insensitive DeviceItem match across all devices
+            foreach (var d in allDevices)
+            {
+                var item = FindDeviceItemRecursiveIgnoreCase(d.DeviceItems, deviceName);
+                if (item != null)
+                {
+                    var sw = ExtractPlcSoftware(item) ?? FindPlcSoftwareRecursive(item.DeviceItems);
+                    if (sw != null) return sw;
+                }
+            }
+
+            error = plcItem != null
+                ? $"Device '{deviceName}' does not contain PlcSoftware."
+                : $"Device '{deviceName}' not found.";
+            return null;
+        }
+
+        private PlcSoftware ExtractPlcSoftware(DeviceItem item)
+        {
+            try
+            {
+                var container = item.GetService<Siemens.Engineering.HW.Features.SoftwareContainer>();
+                return container?.Software as PlcSoftware;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private PlcSoftware FindPlcSoftwareRecursive(DeviceItemComposition items)
+        {
+            foreach (DeviceItem item in items)
+            {
+                var sw = ExtractPlcSoftware(item);
+                if (sw != null) return sw;
+
+                var childSw = FindPlcSoftwareRecursive(item.DeviceItems);
+                if (childSw != null) return childSw;
+            }
+            return null;
+        }
+
+        private DeviceItem FindDeviceItemRecursiveIgnoreCase(DeviceItemComposition items, string name)
+        {
+            foreach (DeviceItem item in items)
+            {
+                if (string.Equals(item.Name, name, StringComparison.OrdinalIgnoreCase)) return item;
+                var found = FindDeviceItemRecursiveIgnoreCase(item.DeviceItems, name);
+                if (found != null) return found;
+            }
+            return null;
+        }
+
+        private Tuple<PlcBlock, string> FindPlcBlock(PlcSoftware software, string blockName, out List<string> suggestions)
+        {
+            var allBlocks = new List<Tuple<PlcBlock, string>>();
+
+            // 1. User program blocks & nested user groups
+            CollectBlocksFromGroup(software.BlockGroup, "Program blocks", allBlocks);
+
+            // 2. System block groups (e.g., Program resources -> PID_Compact / IEC_Timer DBs)
+            try
+            {
+                foreach (PlcSystemBlockGroup sysGroup in software.BlockGroup.SystemBlockGroups)
+                {
+                    CollectBlocksFromSystemGroup(sysGroup, $"System blocks/{sysGroup.Name}", allBlocks);
+                }
+            }
+            catch { }
+
+            // 3. Technology objects (e.g., PID_Compact_1, PID_Temp_1, Motion TO DBs)
+            try
+            {
+                if (software.TechnologicalObjectGroup != null)
+                {
+                    foreach (TechnologicalInstanceDB toDb in software.TechnologicalObjectGroup.TechnologicalObjects)
+                    {
+                        if (!allBlocks.Any(b => ReferenceEquals(b.Item1, toDb) || string.Equals(b.Item1.Name, toDb.Name, StringComparison.Ordinal)))
+                        {
+                            allBlocks.Add(Tuple.Create((PlcBlock)toDb, "Technology objects"));
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            suggestions = new List<string>();
+
+            // Priority 1: exact name match
+            var exact = allBlocks.FirstOrDefault(b => string.Equals(b.Item1.Name, blockName, StringComparison.Ordinal));
+            if (exact != null) return exact;
+
+            // Priority 2: case-insensitive name match
+            var ci = allBlocks.FirstOrDefault(b => string.Equals(b.Item1.Name, blockName, StringComparison.OrdinalIgnoreCase));
+            if (ci != null) return ci;
+
+            // Priority 3: designator match like "OB1", "FB10", "FC5", "DB100", "FB 10"
+            var m = Regex.Match(blockName.Trim(), @"^(OB|FB|FC|DB)\s*(\d+)$", RegexOptions.IgnoreCase);
+            if (m.Success && int.TryParse(m.Groups[2].Value, out int num))
+            {
+                string prefix = m.Groups[1].Value.ToUpperInvariant();
+                var byNum = allBlocks.FirstOrDefault(b =>
+                    b.Item1.Number == num &&
+                    string.Equals(GetBlockTypePrefix(b.Item1), prefix, StringComparison.OrdinalIgnoreCase));
+                if (byNum != null) return byNum;
+            }
+
+            // Build helpful suggestions
+            string queryLower = blockName.Trim().ToLowerInvariant();
+            suggestions = allBlocks
+                .Where(b => b.Item1.Name.ToLowerInvariant().Contains(queryLower))
+                .Select(b => $"{b.Item1.Name} ({GetBlockTypePrefix(b.Item1)}{b.Item1.Number})")
+                .Take(10)
+                .ToList();
+
+            return null;
+        }
+
+        private void CollectBlocksFromGroup(PlcBlockGroup group, string path, List<Tuple<PlcBlock, string>> result)
+        {
+            if (group == null) return;
+            foreach (PlcBlock block in group.Blocks)
+            {
+                result.Add(Tuple.Create(block, path));
+            }
+            foreach (PlcBlockUserGroup childGroup in group.Groups)
+            {
+                CollectBlocksFromGroup(childGroup, $"{path}/{childGroup.Name}", result);
+            }
+        }
+
+        private void CollectBlocksFromSystemGroup(PlcSystemBlockGroup group, string path, List<Tuple<PlcBlock, string>> result)
+        {
+            if (group == null) return;
+            foreach (PlcBlock block in group.Blocks)
+            {
+                result.Add(Tuple.Create(block, path));
+            }
+            foreach (PlcSystemBlockGroup childGroup in group.Groups)
+            {
+                CollectBlocksFromSystemGroup(childGroup, $"{path}/{childGroup.Name}", result);
+            }
+        }
+
+        private static string GetBlockTypePrefix(PlcBlock block)
+        {
+            string typeName = block.GetType().Name;
+            if (typeName.EndsWith("DB", StringComparison.OrdinalIgnoreCase) || typeName.IndexOf("DataBlock", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "DB";
+            if (typeName.Equals("OB", StringComparison.OrdinalIgnoreCase) || typeName.IndexOf("Organization", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "OB";
+            if (typeName.Equals("FB", StringComparison.OrdinalIgnoreCase) || typeName.IndexOf("FunctionBlock", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "FB";
+            if (typeName.Equals("FC", StringComparison.OrdinalIgnoreCase) || typeName.Equals("Function", StringComparison.OrdinalIgnoreCase))
+                return "FC";
+            return typeName.ToUpperInvariant();
+        }
+
+        private static bool TryParseExportOptions(string optionStr, out ExportOptions options, out string error)
+        {
+            error = null;
+            if (string.IsNullOrWhiteSpace(optionStr))
+            {
+                options = ExportOptions.WithDefaults;
+                return true;
+            }
+
+            switch (optionStr.Trim().ToLowerInvariant())
+            {
+                case "none":
+                    options = ExportOptions.None;
+                    return true;
+                case "withdefaults":
+                case "defaults":
+                    options = ExportOptions.WithDefaults;
+                    return true;
+                case "withreadonly":
+                case "readonly":
+                    options = ExportOptions.WithReadOnly;
+                    return true;
+                case "all":
+                case "withdefaultsandreadonly":
+                    options = ExportOptions.WithDefaults | ExportOptions.WithReadOnly;
+                    return true;
+                default:
+                    options = ExportOptions.WithDefaults;
+                    error = $"Invalid export_options '{optionStr}'. Supported values: 'WithDefaults', 'None', 'WithReadOnly', 'All'.";
+                    return false;
+            }
+        }
+
+        private static Dictionary<string, object> ExtractTechnologicalParameters(TechnologicalInstanceDB toDb)
+        {
+            var dict = new Dictionary<string, object>();
+            try
+            {
+                if (toDb?.Parameters == null) return dict;
+                foreach (TechnologicalParameter param in toDb.Parameters)
+                {
+                    try
+                    {
+                        if (!string.IsNullOrEmpty(param.Name) && param.Value != null)
+                        {
+                            dict[param.Name] = param.Value.ToString();
+                        }
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            return dict;
         }
 
         public string CreatePlcTagTable(string deviceName, string tableName)
